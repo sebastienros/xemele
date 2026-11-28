@@ -12,7 +12,7 @@ public sealed partial class XmlReader : IDisposable
     private XmlStreamingPump? pump;
     private OptimisticPullReader? optimistic;
     private readonly CancellationToken cancellationToken;
-    private byte[]? inputBuffer;
+    private byte[]? inputBuffer, replayBuffer;
     private readonly Cursor current = new();
     private int gate;
     private bool disposed, faulted, completed;
@@ -113,14 +113,16 @@ public sealed partial class XmlReader : IDisposable
                                 optimistic.ReadMoreFrom(input);
                                 break;
                             case OptimisticPullReader.Step.Declined:
-                                FallbackToPump(cancellationToken);
+                                if (FallbackToPump(cancellationToken))
+                                {
+                                    return true;
+                                }
                                 goto PumpLoop;
                         }
                     }
                 }
 
             PumpLoop:
-                inputBuffer ??= ArrayPool<byte>.Shared.Rent(InputBufferSize);
                 pump!.SetAsyncResources(false);
                 while (true)
                 {
@@ -139,7 +141,9 @@ public sealed partial class XmlReader : IDisposable
                         case StreamingStep.Rejected:
                             throw new XmlParseException([pump.Diagnostic!]);
                         case StreamingStep.NeedInput:
+                            ReleaseReplayBuffer();
                             cancellationToken.ThrowIfCancellationRequested();
+                            inputBuffer ??= ArrayPool<byte>.Shared.Rent(InputBufferSize);
                             var count = input.Read(inputBuffer.AsSpan(0, InputBufferSize));
                             pump.Supply(inputBuffer.AsMemory(0, count), count == 0);
                             break;
@@ -152,7 +156,6 @@ public sealed partial class XmlReader : IDisposable
             {
                 faulted = true;
                 current.Clear();
-                ReleaseBuffer();
                 optimistic?.Dispose();
                 optimistic = null;
                 try
@@ -160,26 +163,33 @@ public sealed partial class XmlReader : IDisposable
                     pump?.Dispose();
                 }
                 catch { }
+                finally { ReleaseBuffers(); }
                 throw;
             }
         }
         finally { Exit(); }
     }
 
-    private void FallbackToPump(CancellationToken token)
+    private bool FallbackToPump(CancellationToken token)
     {
         var opt = optimistic!;
         optimistic = null;
-        var emitted = opt.EmittedTokens;
+        var events = opt.EmittedNonTextTokens;
+        var text = opt.EmittedTrailingTextLength;
         try
         {
             pump = new(options, allowBulkText: true);
             pump.SetAsyncResources(false);
-            if (!opt.RawInput.IsEmpty || opt.EofSeen)
+            var raw = opt.RawInput;
+            if (!raw.IsEmpty || opt.EofSeen)
             {
-                pump.Supply(opt.RawInput, opt.EofSeen);
+                // Supply borrows the bytes until the pump requests input or is disposed.
+                replayBuffer = opt.DetachRawBuffer();
+                pump.Supply(raw, opt.EofSeen);
             }
-            for (var skipped = 0; skipped < emitted; skipped++)
+            // Text fragmentation depends on the decoder's input boundaries and
+            // reference handling. Replay markup events and trailing text separately.
+            while (events > 0 || text > 0)
             {
                 current.Clear();
                 switch (pump.Advance(current, token))
@@ -189,6 +199,27 @@ public sealed partial class XmlReader : IDisposable
                         {
                             throw new XmlParseException([terminal]);
                         }
+                        if (events > 0)
+                        {
+                            if (current.Kind != XmlTokenKind.Text)
+                            {
+                                events--;
+                            }
+                        }
+                        else
+                        {
+                            if (current.Kind != XmlTokenKind.Text)
+                            {
+                                throw new InvalidOperationException("Fallback replay ended before the delivered text.");
+                            }
+                            var length = current.Get(0).Length;
+                            if (length > text)
+                            {
+                                current.SkipTextPrefix(text, opt.TextEndLocation);
+                                return true;
+                            }
+                            text -= length;
+                        }
                         break;
                     case StreamingStep.Rejected:
                         throw new XmlParseException([pump.Diagnostic!]);
@@ -197,6 +228,7 @@ public sealed partial class XmlReader : IDisposable
                 }
             }
             current.Clear();
+            return false;
         }
         finally
         {
@@ -217,19 +249,31 @@ public sealed partial class XmlReader : IDisposable
 
             disposed = true;
             current.Clear();
-            ReleaseBuffer();
             optimistic?.Dispose();
             optimistic = null;
             try
             {
                 pump?.Dispose();
             }
-            finally { current.Release(); }
+            finally
+            {
+                ReleaseBuffers();
+                current.Release();
+            }
         }
         finally { Exit(); }
     }
-    private void ReleaseBuffer()
+    private void ReleaseReplayBuffer()
     {
+        if (replayBuffer is { } buffer)
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            replayBuffer = null;
+        }
+    }
+    private void ReleaseBuffers()
+    {
+        ReleaseReplayBuffer();
         if (inputBuffer is { Length: > 0 })
         {
             ArrayPool<byte>.Shared.Return(inputBuffer);
@@ -590,6 +634,12 @@ public sealed partial class XmlReader : IDisposable
         {
             Copy(0, text);
             return Set(XmlTokenKind.Text, location);
+        }
+        internal void SkipTextPrefix(int length, XmlLocation location)
+        {
+            starts[0] += length;
+            lengths[0] -= length;
+            Location = location;
         }
         public override bool Comment(ReadOnlySpan<char> text, XmlLocation location)
         {

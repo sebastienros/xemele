@@ -61,14 +61,16 @@ public sealed partial class XmlReader : IAsyncDisposable
                                 await optimistic.ReadMoreFromAsync(input, token).ConfigureAwait(false);
                                 break;
                             case OptimisticPullReader.Step.Declined:
-                                FallbackToPump(token);
+                                if (FallbackToPump(token))
+                                {
+                                    return true;
+                                }
                                 goto PumpLoop;
                         }
                     }
                 }
 
             PumpLoop:
-                inputBuffer ??= ArrayPool<byte>.Shared.Rent(InputBufferSize);
                 pump!.SetAsyncResources(true);
                 while (true)
                 {
@@ -87,7 +89,9 @@ public sealed partial class XmlReader : IAsyncDisposable
                         case StreamingStep.Rejected:
                             throw new XmlParseException([pump.Diagnostic!]);
                         case StreamingStep.NeedInput:
+                            ReleaseReplayBuffer();
                             token.ThrowIfCancellationRequested();
+                            inputBuffer ??= ArrayPool<byte>.Shared.Rent(InputBufferSize);
                             var count = await input.ReadAsync(inputBuffer.AsMemory(0, InputBufferSize), token).ConfigureAwait(false);
                             pump.Supply(inputBuffer.AsMemory(0, count), count == 0);
                             break;
@@ -100,7 +104,6 @@ public sealed partial class XmlReader : IAsyncDisposable
             {
                 faulted = true;
                 current.Clear();
-                ReleaseBuffer();
                 optimistic?.Dispose();
                 optimistic = null;
                 try
@@ -111,6 +114,7 @@ public sealed partial class XmlReader : IAsyncDisposable
                     }
                 }
                 catch { }
+                finally { ReleaseBuffers(); }
                 throw;
             }
         }
@@ -131,7 +135,6 @@ public sealed partial class XmlReader : IAsyncDisposable
 
             disposed = true;
             current.Clear();
-            ReleaseBuffer();
             optimistic?.Dispose();
             optimistic = null;
             try
@@ -141,7 +144,11 @@ public sealed partial class XmlReader : IAsyncDisposable
                     await pump.DisposeAsync().ConfigureAwait(false);
                 }
             }
-            finally { current.Release(); }
+            finally
+            {
+                ReleaseBuffers();
+                current.Release();
+            }
         }
         finally { Exit(); }
     }
