@@ -12,7 +12,7 @@ namespace Xemele.Streaming;
 // (DTD prohibited/absent, no recovery). When it encounters any construct or
 // error it does not handle, it returns Declined so XmlReader can replay the
 // raw stream through the authoritative XmlStreamingPump from the start and
-// fast-forward to the exact token index already emitted.
+// skip the markup events and text already delivered.
 internal sealed class OptimisticPullReader : IDisposable
 {
     internal enum Step
@@ -109,9 +109,18 @@ internal sealed class OptimisticPullReader : IDisposable
     private XmlLocation pendingCloseLocation;
     private XmlLocation cdataEndLocation;
 
-    internal int EmittedTokens { get; private set; }
+    internal int EmittedNonTextTokens { get; private set; }
+    internal int EmittedTrailingTextLength { get; private set; }
+    internal XmlLocation TextEndLocation => Loc(line, Column(i), i);
     internal ReadOnlyMemory<byte> RawInput => rawBytes.AsMemory(0, rawLength);
     internal bool EofSeen => eof;
+
+    internal byte[] DetachRawBuffer()
+    {
+        var buffer = rawBytes;
+        rawBytes = [];
+        return buffer;
+    }
 
     internal OptimisticPullReader(XmlParseOptions options)
     {
@@ -268,6 +277,24 @@ internal sealed class OptimisticPullReader : IDisposable
 
     internal Step Advance(XmlReader.Cursor cursor)
     {
+        var step = Scan(cursor);
+        if (step == Step.Token)
+        {
+            if (cursor.Kind == XmlTokenKind.Text)
+            {
+                EmittedTrailingTextLength += cursor.Get(0).Length;
+            }
+            else
+            {
+                EmittedNonTextTokens++;
+                EmittedTrailingTextLength = 0;
+            }
+        }
+        return step;
+    }
+
+    private Step Scan(XmlReader.Cursor cursor)
+    {
         if (rawLength > docLimit || rawLength > expandedLimit)
         {
             return Step.Declined;
@@ -279,7 +306,6 @@ internal sealed class OptimisticPullReader : IDisposable
             {
                 case Phase.BeforeDocument:
                     phase = Phase.BeforeProlog;
-                    EmittedTokens++;
                     cursor.StartDocument(new(null, 1, 1, 0));
                     return Step.Token;
 
@@ -311,7 +337,6 @@ internal sealed class OptimisticPullReader : IDisposable
                                 return declStep;
                             }
                             phase = Phase.Prolog;
-                            EmittedTokens++;
                             return Step.Token;
                         }
                     }
@@ -321,11 +346,6 @@ internal sealed class OptimisticPullReader : IDisposable
                 case Phase.Prolog:
                 {
                     var miscStep = TryReadMisc(cursor);
-                    if (miscStep == Step.Token)
-                    {
-                        EmittedTokens++;
-                        return Step.Token;
-                    }
                     if (miscStep != Step.Completed)
                     {
                         return miscStep;
@@ -353,21 +373,11 @@ internal sealed class OptimisticPullReader : IDisposable
                         {
                             return Step.Declined;
                         }
-                        var commentStep = TryReadComment(cursor);
-                        if (commentStep == Step.Token)
-                        {
-                            EmittedTokens++;
-                        }
-                        return commentStep;
+                        return TryReadComment(cursor);
                     }
                     if (next == '?')
                     {
-                        var piStep = TryReadProcessingInstruction(cursor);
-                        if (piStep == Step.Token)
-                        {
-                            EmittedTokens++;
-                        }
-                        return piStep;
+                        return TryReadProcessingInstruction(cursor);
                     }
                     phase = Phase.Content;
                     break;
@@ -376,7 +386,6 @@ internal sealed class OptimisticPullReader : IDisposable
                 case Phase.EmptyClose:
                 {
                     phase = depth == 0 ? Phase.Epilog : Phase.Content;
-                    EmittedTokens++;
                     ref readonly var closeName = ref names[pendingCloseNameId];
                     cursor.SetOwnedEndElement(closeName.Local, closeName.Prefix, pendingCloseUri, pendingCloseLocation);
                     pendingCloseNameId = -1;
@@ -388,7 +397,6 @@ internal sealed class OptimisticPullReader : IDisposable
                     var cdataBodyStep = TryReadCDataBody(cursor);
                     if (cdataBodyStep == Step.Token)
                     {
-                        EmittedTokens++;
                         return Step.Token;
                     }
                     if (cdataBodyStep == Step.Completed)
@@ -401,7 +409,6 @@ internal sealed class OptimisticPullReader : IDisposable
                 case Phase.CDataEnd:
                 {
                     phase = Phase.Content;
-                    EmittedTokens++;
                     cursor.EndCData(cdataEndLocation);
                     return Step.Token;
                 }
@@ -414,12 +421,7 @@ internal sealed class OptimisticPullReader : IDisposable
                     }
                     if (rawBytes[i] != '<')
                     {
-                        var textStep = TryReadText(cursor);
-                        if (textStep == Step.Token)
-                        {
-                            EmittedTokens++;
-                        }
-                        return textStep;
+                        return TryReadText(cursor);
                     }
                     if (i + 3 >= rawLength && !eof)
                     {
@@ -434,13 +436,9 @@ internal sealed class OptimisticPullReader : IDisposable
                         case (byte)'/':
                         {
                             var closeStep = TryReadCloseTag(cursor);
-                            if (closeStep == Step.Token)
+                            if (closeStep == Step.Token && depth == 0)
                             {
-                                EmittedTokens++;
-                                if (depth == 0)
-                                {
-                                    phase = Phase.Epilog;
-                                }
+                                phase = Phase.Epilog;
                             }
                             return closeStep;
                         }
@@ -448,37 +446,17 @@ internal sealed class OptimisticPullReader : IDisposable
                         {
                             if (i + 2 < rawLength && rawBytes[i + 2] == '[')
                             {
-                                var cdataStep = TryReadStartCData(cursor);
-                                if (cdataStep == Step.Token)
-                                {
-                                    EmittedTokens++;
-                                }
-                                return cdataStep;
+                                return TryReadStartCData(cursor);
                             }
-                            var commentStep = TryReadComment(cursor);
-                            if (commentStep == Step.Token)
-                            {
-                                EmittedTokens++;
-                            }
-                            return commentStep;
+                            return TryReadComment(cursor);
                         }
                         case (byte)'?':
                         {
-                            var piStep = TryReadProcessingInstruction(cursor);
-                            if (piStep == Step.Token)
-                            {
-                                EmittedTokens++;
-                            }
-                            return piStep;
+                            return TryReadProcessingInstruction(cursor);
                         }
                         default:
                         {
-                            var openStep = TryReadOpenTag(cursor);
-                            if (openStep == Step.Token)
-                            {
-                                EmittedTokens++;
-                            }
-                            return openStep;
+                            return TryReadOpenTag(cursor);
                         }
                     }
                 }
@@ -486,11 +464,6 @@ internal sealed class OptimisticPullReader : IDisposable
                 case Phase.Epilog:
                 {
                     var miscStep = TryReadMisc(cursor);
-                    if (miscStep == Step.Token)
-                    {
-                        EmittedTokens++;
-                        return Step.Token;
-                    }
                     if (miscStep != Step.Completed)
                     {
                         return miscStep;
@@ -519,28 +492,17 @@ internal sealed class OptimisticPullReader : IDisposable
                     var next = rawBytes[i + 1];
                     if (next == '!')
                     {
-                        var commentStep = TryReadComment(cursor);
-                        if (commentStep == Step.Token)
-                        {
-                            EmittedTokens++;
-                        }
-                        return commentStep;
+                        return TryReadComment(cursor);
                     }
                     if (next == '?')
                     {
-                        var piStep = TryReadProcessingInstruction(cursor);
-                        if (piStep == Step.Token)
-                        {
-                            EmittedTokens++;
-                        }
-                        return piStep;
+                        return TryReadProcessingInstruction(cursor);
                     }
                     return Step.Declined;
                 }
 
                 case Phase.EndDocument:
                     phase = Phase.Done;
-                    EmittedTokens++;
                     cursor.EndDocument(Loc(line, Column(i), i));
                     return Step.Token;
 

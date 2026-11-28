@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Xemele.Streaming;
 using Xunit;
@@ -80,6 +81,131 @@ public sealed class ReaderTests
             Assert.Equal([XmlTokenKind.StartDocument, XmlTokenKind.Declaration, XmlTokenKind.StartElement, XmlTokenKind.StartCData, XmlTokenKind.EndCData, XmlTokenKind.Comment, XmlTokenKind.ProcessingInstruction, XmlTokenKind.EndElement, XmlTokenKind.EndDocument], kinds.Where(k => k != XmlTokenKind.Text));
         }
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FallbackPreservesElementsAndReferenceTextAcrossRefills(bool asynchronous)
+    {
+        const int cells = 512;
+        var xml = new StringBuilder("<r><![CDATA[x😀]]><empty/>");
+        var expected = new StringBuilder("<r><![CDATA[x😀]]><empty></empty>");
+        for (var i = 0; i < cells; i++)
+        {
+            xml.Append("<c>").Append(i).Append("α&amp;😀</c>");
+            expected.Append("<c>").Append(i).Append("α&😀</c>");
+        }
+        xml.Append("</r>");
+        expected.Append("</r>");
+
+        var actual = await ReadWithReplay(xml.ToString(), asynchronous);
+        Assert.Equal(expected.ToString(), actual);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FallbackPreservesTrailingTextBeforeFirstElement(bool asynchronous)
+    {
+        var spaces = new string(' ', 4096);
+        var actual = await ReadWithReplay(spaces + " \r\n<r/>", asynchronous);
+        Assert.Equal(spaces + " \n<r></r>", actual);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FallbackRetainsUnreadReplayBytesAcrossReads(bool asynchronous)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var prefix = new string('x', 4093);
+        var suffix = new string('y', 4000);
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes("<r>" + prefix + "<s>" + suffix + "</s></r>"));
+        await using var reader = Reader.Create(input, new()
+        {
+            Limits = new() { ExpandedCharacters = 4096 }
+        }, token);
+
+        Assert.True(await ReadNext());
+        Assert.Equal(XmlTokenKind.StartDocument, reader.TokenKind);
+        Assert.True(await ReadNext());
+        Assert.Equal(XmlTokenKind.StartElement, reader.TokenKind);
+        Assert.True(await ReadNext());
+        Assert.Equal(XmlTokenKind.Text, reader.TokenKind);
+        Assert.Equal(input.Length, input.Position);
+
+        var content = new StringBuilder().Append(reader.ValueSpan);
+        // Overwrite any same-sized array the reader returned during fallback.
+        var rented = ArrayPool<byte>.Shared.Rent(8192);
+        try
+        {
+            rented.AsSpan().Fill(0xFF);
+            while (await ReadNext())
+            {
+                if (reader.TokenKind == XmlTokenKind.Text)
+                {
+                    content.Append(reader.ValueSpan);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+        Assert.Equal(prefix + suffix, content.ToString());
+
+        ValueTask<bool> ReadNext() => asynchronous ? reader.ReadAsync(token) : new(reader.Read());
+    }
+
+    private static async Task<string> ReadWithReplay(string xml, bool asynchronous)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes(xml));
+        // A second 4096-byte refill crosses the optimistic replay threshold.
+        await using var reader = Reader.Create(input, new()
+        {
+            Limits = new() { ExpandedCharacters = 4096 }
+        }, token);
+        var content = new StringBuilder();
+        long? previous = null;
+        var ended = false;
+        while (asynchronous ? await reader.ReadAsync(token) : reader.Read())
+        {
+            Assert.False(ended);
+            var offset = Assert.IsType<long>(reader.Location.ByteOffset);
+            Assert.True(previous is null || offset >= previous, $"Event offset regressed from {previous} to {offset}.");
+            previous = offset;
+            switch (reader.TokenKind)
+            {
+                case XmlTokenKind.StartDocument:
+                    break;
+                case XmlTokenKind.Text:
+                    content.Append(reader.ValueSpan);
+                    break;
+                case XmlTokenKind.StartCData:
+                    content.Append("<![CDATA[");
+                    break;
+                case XmlTokenKind.EndCData:
+                    content.Append("]]>");
+                    break;
+                case XmlTokenKind.StartElement:
+                    content.Append('<').Append(reader.LocalName).Append('>');
+                    break;
+                case XmlTokenKind.EndElement:
+                    content.Append("</").Append(reader.LocalName).Append('>');
+                    break;
+                case XmlTokenKind.EndDocument:
+                    ended = true;
+                    Assert.Equal(input.Length, offset);
+                    break;
+                default:
+                    Assert.Fail($"Unexpected event {reader.TokenKind}.");
+                    break;
+            }
+        }
+        Assert.True(ended);
+        return content.ToString();
+    }
+
     [Theory]
     [InlineData("<r a='v'>", "XML.Syntax")]
     [InlineData("<!DOCTYPE r><r/>", "XML.DtdProhibited")]
